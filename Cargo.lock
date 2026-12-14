@@ -3038,6 +3038,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vtr_pb_type_viz"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "rfd",
+ "roxmltree",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
