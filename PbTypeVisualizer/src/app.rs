@@ -1,4 +1,5 @@
 use crate::arch::{self, Arch, IcKind, PbType, PortKind};
+use crate::bg::{self, Task};
 use crate::scene::{G, NodeKind, Options, Owner, Scene};
 use crate::style::{self, Rgb};
 use crate::svg;
@@ -8,6 +9,9 @@ use eframe::egui::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// A path from a top-level pb_type down the hierarchy: (mode, child) pairs.
 pub type HierPath = Vec<(usize, usize)>;
@@ -40,7 +44,7 @@ type SceneKey = (usize, HierPath, Option<usize>, Options);
 
 pub struct VizApp {
     file: Option<PathBuf>,
-    arch: Option<Arch>,
+    arch: Option<Arc<Arch>>,
     error: Option<String>,
     tab: usize,
     tabs: Vec<Tab>,
@@ -50,6 +54,12 @@ pub struct VizApp {
     scene_key: Option<SceneKey>,
     selected: Option<Sel>,
     status: String,
+    /// Background work: an open-file dialog, a file being parsed, a scene
+    /// being laid out and routed (with its cancel flag), a save.
+    dialog: Option<Task<Option<PathBuf>>>,
+    loading: Option<(PathBuf, Task<Result<Arch, String>>)>,
+    scene_job: Option<(SceneKey, Task<Scene>, Arc<AtomicBool>)>,
+    saving: Option<Task<Option<String>>>,
 }
 
 fn col(rgb: Rgb) -> Color32 {
@@ -71,7 +81,7 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 impl VizApp {
-    pub fn new(file: Option<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
         let mut app = Self {
             file: None,
             arch: None,
@@ -87,49 +97,86 @@ impl VizApp {
             scene_key: None,
             selected: None,
             status: String::new(),
+            dialog: None,
+            loading: None,
+            scene_job: None,
+            saving: None,
         };
         if let Some(f) = file {
-            app.load(f);
+            app.load(ctx, f);
         }
         app
     }
 
-    fn load(&mut self, path: PathBuf) {
-        match arch::parse_file(&path) {
-            Ok(a) => {
-                let same_file = self.file.as_ref() == Some(&path);
-                if !same_file || self.tabs.len() != a.top.len() {
-                    self.tab = 0;
-                    self.tabs = a.top.iter().map(|_| Tab::default()).collect();
-                    self.modes.clear();
-                } else {
-                    // Reload: keep navigation where it is still valid.
-                    for (ti, t) in self.tabs.iter_mut().enumerate() {
-                        while !t.path.is_empty() && pb_at(&a, ti, &t.path).is_none() {
-                            t.path.pop();
-                        }
-                    }
+    /// Parse the file on a background thread.
+    fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let p = path.clone();
+        self.loading = Some((path, Task::spawn(ctx, move || arch::parse_file(&p))));
+    }
+
+    fn loaded(&mut self, path: PathBuf, a: Arch) {
+        let same_file = self.file.as_ref() == Some(&path);
+        if !same_file || self.tabs.len() != a.top.len() {
+            self.tab = 0;
+            self.tabs = a.top.iter().map(|_| Tab::default()).collect();
+            self.modes.clear();
+        } else {
+            // Reload: keep navigation where it is still valid.
+            for (ti, t) in self.tabs.iter_mut().enumerate() {
+                while !t.path.is_empty() && pb_at(&a, ti, &t.path).is_none() {
+                    t.path.pop();
                 }
-                self.arch = Some(a);
-                self.file = Some(path);
-                self.error = None;
-                self.scene_key = None;
-                self.selected = None;
             }
-            Err(e) => self.error = Some(e),
+        }
+        self.arch = Some(Arc::new(a));
+        self.file = Some(path);
+        self.error = None;
+        self.scene_key = None;
+        self.selected = None;
+    }
+
+    fn busy(&self) -> bool {
+        self.dialog.is_some() || self.loading.is_some()
+    }
+
+    /// Collect the results of finished dialogs, loads and saves.
+    fn poll_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.dialog.as_ref().and_then(Task::poll) {
+            self.dialog = None;
+            match r {
+                Ok(Some(p)) => self.load(ctx, p),
+                Ok(None) => {}
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(r) = self.loading.as_ref().and_then(|(_, t)| t.poll()) {
+            let (path, _) = self.loading.take().unwrap();
+            match r.and_then(|x| x) {
+                Ok(a) => self.loaded(path, a),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(r) = self.saving.as_ref().and_then(Task::poll) {
+            self.saving = None;
+            match r {
+                Ok(Some(msg)) => self.status = msg,
+                Ok(None) => {}
+                Err(e) => self.status = e,
+            }
         }
     }
 
-    fn open_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let mut dlg = rfd::AsyncFileDialog::new()
             .add_filter("VTR architecture", &["xml"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = self.file.as_ref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
         }
-        if let Some(p) = dlg.pick_file() {
-            self.load(p);
-        }
+        self.dialog = Some(bg::pick_file(ctx, dlg));
     }
 
     fn path(&self) -> &HierPath {
@@ -194,56 +241,86 @@ impl VizApp {
         self.navigate(p);
     }
 
-    fn ensure_scene(&mut self) {
-        let Some(arch) = &self.arch else { return };
-        if arch.top.is_empty() {
+    /// The scene the UI should currently show.
+    fn wanted_key(&self) -> Option<SceneKey> {
+        let arch = self.arch.as_ref()?;
+        let path = self.path().clone();
+        let pb = pb_at(arch, self.tab, &path)?;
+        let mode = self.mode_of(self.tab, &path, pb);
+        Some((self.tab, path, mode, self.opts))
+    }
+
+    /// True when `self.scene` is the one for the current view.
+    fn scene_ready(&self) -> bool {
+        self.scene_key.is_some() && self.scene_key == self.wanted_key()
+    }
+
+    /// Lay out and route the current view on a background thread. Quick
+    /// scenes still appear in the same frame; slow ones show a spinner.
+    fn ensure_scene(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.wanted_key() else { return };
+        if self.scene_key.as_ref() == Some(&key) {
             return;
         }
-        let path = self.path().clone();
-        let Some(pb) = pb_at(arch, self.tab, &path) else { return };
-        let mode = self.mode_of(self.tab, &path, pb);
-        let key = (self.tab, path, mode, self.opts);
-        if self.scene_key.as_ref() != Some(&key) {
-            self.scene = Scene::build(pb, mode, self.opts);
-            self.scene_key = Some(key);
+        if self.scene_job.as_ref().is_none_or(|(k, _, _)| *k != key) {
+            if let Some((_, _, cancel)) = self.scene_job.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let arch = Arc::clone(self.arch.as_ref().unwrap());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancel);
+            let (tab, path, mode, opts) = key.clone();
+            let task = Task::spawn(ctx, move || {
+                let pb = pb_at(&arch, tab, &path).expect("view path is valid");
+                Scene::build(pb, mode, opts, &flag)
+            });
+            self.scene_job = Some((key.clone(), task, cancel));
             self.selected = None;
-            self.tabs[self.tab].fit = true;
-            let failed = self.scene.nets.iter().filter(|n| n.failed).count();
-            self.status = format!(
-                "{} blocks · {} nets · routed in {:.0} ms{}",
-                self.scene.nodes.len(),
-                self.scene.nets.len(),
-                self.scene.route_ms,
-                if failed > 0 { format!(" · {failed} unroutable (red)") } else { String::new() }
-            );
+        }
+        let Some(r) = self.scene_job.as_ref().and_then(|(_, t, _)| t.wait(Duration::from_millis(30))) else {
+            return;
+        };
+        self.scene_job = None;
+        match r {
+            Ok(scene) => {
+                self.scene = scene;
+                self.scene_key = Some(key);
+                self.selected = None;
+                self.tabs[self.tab].fit = true;
+                let failed = self.scene.nets.iter().filter(|n| n.failed).count();
+                self.status = format!(
+                    "{} blocks · {} nets · routed in {:.0} ms{}",
+                    self.scene.nodes.len(),
+                    self.scene.nets.len(),
+                    self.scene.route_ms,
+                    if failed > 0 { format!(" · {failed} unroutable (red)") } else { String::new() }
+                );
+            }
+            Err(e) => self.error = Some(e),
         }
     }
 
-    fn export_svg(&mut self) {
-        let name = format!("{}.svg", self.breadcrumb_text().replace(" › ", "__").replace([' ', '(', ')'], "_"));
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("SVG", &["svg"])
-            .set_file_name(name)
-            .save_file()
-        {
-            let doc = svg::render(&self.scene, &self.breadcrumb_text());
-            self.status = match std::fs::write(&p, doc) {
-                Ok(()) => format!("Wrote {}", p.display()),
-                Err(e) => format!("Export failed: {e}"),
-            };
+    fn export_svg(&mut self, ctx: &egui::Context) {
+        if self.saving.is_some() || !self.scene_ready() {
+            return;
         }
+        let name = format!("{}.svg", self.breadcrumb_text().replace(" › ", "__").replace([' ', '(', ')'], "_"));
+        let dlg = rfd::AsyncFileDialog::new().add_filter("SVG", &["svg"]).set_file_name(name);
+        let doc = svg::render(&self.scene, &self.breadcrumb_text());
+        self.saving = Some(bg::save_file(ctx, dlg, doc));
     }
 
     // ------------------------------------------------------------ panels
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Open…").clicked() {
-                self.open_dialog();
+            let busy = self.busy();
+            if ui.add_enabled(!busy, egui::Button::new("📂 Open…")).clicked() {
+                self.open_dialog(ui.ctx());
             }
-            if ui.add_enabled(self.file.is_some(), egui::Button::new("⟳ Reload")).clicked() {
+            if ui.add_enabled(self.file.is_some() && !busy, egui::Button::new("⟳ Reload")).clicked() {
                 if let Some(p) = self.file.clone() {
-                    self.load(p);
+                    self.load(ui.ctx(), p);
                 }
             }
             ui.separator();
@@ -256,8 +333,9 @@ impl VizApp {
             if ui.button("Fit (F)").clicked() {
                 self.tabs.get_mut(self.tab).map(|t| t.fit = true);
             }
-            if ui.add_enabled(self.scene_key.is_some(), egui::Button::new("Export SVG…")).clicked() {
-                self.export_svg();
+            let can_export = self.scene_ready() && self.saving.is_none();
+            if ui.add_enabled(can_export, egui::Button::new("Export SVG…")).clicked() {
+                self.export_svg(ui.ctx());
             }
         });
         let Some(arch) = &self.arch else { return };
@@ -328,6 +406,7 @@ impl VizApp {
         });
         if let Some(m) = set_mode {
             self.modes.insert((self.tab, self.path().clone()), m);
+            self.selected = None;
         }
         if let Some(p) = go {
             self.navigate(p);
@@ -431,7 +510,8 @@ impl VizApp {
             // Selection details
             let pb = pb_at(arch, self.tab, self.path()).unwrap();
             let mode = self.mode_of(self.tab, self.path(), pb).map(|m| &pb.modes[m]);
-            match self.selected {
+            let selected = if self.scene_ready() { self.selected } else { None };
+            match selected {
                 Some(Sel::Node(n)) => {
                     let node = &self.scene.nodes[n];
                     match &node.kind {
@@ -513,7 +593,7 @@ impl VizApp {
             for a in &pb.annotations {
                 ui.label(egui::RichText::new(a).weak());
             }
-            if !self.scene.warnings.is_empty() {
+            if self.scene_ready() && !self.scene.warnings.is_empty() {
                 egui::CollapsingHeader::new(
                     egui::RichText::new(format!("⚠ {} interconnect warnings", self.scene.warnings.len()))
                         .color(Color32::from_rgb(230, 170, 60)),
@@ -540,7 +620,13 @@ impl VizApp {
         let rect = resp.rect;
         painter.rect_filled(rect, CornerRadius::ZERO, col(style::BG));
 
-        if self.scene_key.is_none() {
+        if !self.scene_ready() {
+            if self.scene_job.is_some() || self.loading.is_some() {
+                let what = if self.loading.is_some() { "Loading architecture…" } else { "Laying out and routing…" };
+                painter.text(rect.center(), Align2::CENTER_CENTER, what, FontId::proportional(18.0), Color32::GRAY);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                return;
+            }
             let msg = match (&self.error, &self.arch) {
                 (Some(e), _) => e.clone(),
                 (None, Some(_)) => "No top-level pb_types found.".into(),
@@ -839,8 +925,9 @@ impl VizApp {
 
 impl eframe::App for VizApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tasks(ctx);
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            self.load(p);
+            self.load(ctx, p);
         }
         let typing = ctx.wants_keyboard_input();
         let (fit, up, esc, open) = ctx.input(|i| {
@@ -865,27 +952,38 @@ impl eframe::App for VizApp {
             self.selected = None;
         }
         if open {
-            self.open_dialog();
+            self.open_dialog(ctx);
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
-        self.ensure_scene();
+        self.ensure_scene(ctx);
         egui::TopBottomPanel::top("crumbs").show(ctx, |ui| self.crumbs(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| match &self.error {
-                Some(e) => {
-                    ui.colored_label(Color32::from_rgb(230, 80, 80), e);
+            ui.horizontal(|ui| {
+                if let Some((p, _)) = &self.loading {
+                    ui.spinner();
+                    ui.label(format!("Loading {}…", p.display()));
+                    ui.separator();
+                } else if self.dialog.is_some() {
+                    ui.spinner();
+                    ui.label("Waiting for file dialog…");
+                    ui.separator();
+                } else if self.scene_job.is_some() {
+                    ui.spinner();
+                    ui.label("Laying out and routing…");
+                    ui.separator();
                 }
-                None => {
-                    ui.label(&self.status);
-                }
+                match &self.error {
+                    Some(e) => ui.colored_label(Color32::from_rgb(230, 80, 80), e),
+                    None => ui.label(&self.status),
+                };
             });
         });
         egui::SidePanel::right("details")
             .resizable(true)
             .default_width(360.0)
             .show(ctx, |ui| self.side_panel(ui));
-        self.ensure_scene();
+        self.ensure_scene(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.canvas(ui));

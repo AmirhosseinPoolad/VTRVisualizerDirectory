@@ -1,4 +1,5 @@
 use crate::arch::{self, Arch};
+use crate::bg::{self, Task};
 use crate::graph::{BuildOptions, EdgeKind, Graph, NodeKind};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
@@ -21,6 +22,10 @@ pub struct VizApp {
     drag_node: Option<usize>,
     search: String,
     status: String,
+    /// Background work: an open-file dialog, a file being parsed, a save.
+    dialog: Option<Task<Option<PathBuf>>>,
+    loading: Option<(PathBuf, Task<Result<(Arch, Graph), String>>)>,
+    saving: Option<Task<Option<String>>>,
 }
 
 fn node_color(kind: NodeKind) -> Color32 {
@@ -34,7 +39,7 @@ fn node_color(kind: NodeKind) -> Color32 {
 }
 
 impl VizApp {
-    pub fn new(path: Option<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, path: Option<PathBuf>) -> Self {
         let mut app = Self {
             path: None,
             arch: None,
@@ -49,22 +54,66 @@ impl VizApp {
             drag_node: None,
             search: String::new(),
             status: String::new(),
+            dialog: None,
+            loading: None,
+            saving: None,
         };
         if let Some(p) = path {
-            app.load(p);
+            app.load(ctx, p);
         }
         app
     }
 
-    fn load(&mut self, path: PathBuf) {
-        match arch::parse_file(&path) {
-            Ok(a) => {
-                self.arch = Some(a);
-                self.error = None;
-                self.path = Some(path);
-                self.rebuild();
+    /// Parse the file (and lay out its graph) on a background thread.
+    fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let opts = self.opts;
+        let p = path.clone();
+        self.loading = Some((
+            path,
+            Task::spawn(ctx, move || {
+                let arch = arch::parse_file(&p)?;
+                let graph = Graph::build(&arch, opts);
+                Ok((arch, graph))
+            }),
+        ));
+    }
+
+    fn busy(&self) -> bool {
+        self.dialog.is_some() || self.loading.is_some()
+    }
+
+    /// Collect the results of finished background tasks.
+    fn poll_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.dialog.as_ref().and_then(Task::poll) {
+            self.dialog = None;
+            match r {
+                Ok(Some(p)) => self.load(ctx, p),
+                Ok(None) => {}
+                Err(e) => self.error = Some(e),
             }
-            Err(e) => self.error = Some(e),
+        }
+        if let Some(r) = self.loading.as_ref().and_then(|(_, t)| t.poll()) {
+            let (path, _) = self.loading.take().unwrap();
+            match r.and_then(|x| x) {
+                Ok((arch, graph)) => {
+                    self.arch = Some(arch);
+                    self.graph = graph;
+                    self.path = Some(path);
+                    self.error = None;
+                    self.selected = None;
+                    self.drag_node = None;
+                    self.fit_pending = true;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(r) = self.saving.as_ref().and_then(Task::poll) {
+            self.saving = None;
+            match r {
+                Ok(Some(msg)) => self.status = msg,
+                Ok(None) => {}
+                Err(e) => self.status = e,
+            }
         }
     }
 
@@ -77,35 +126,33 @@ impl VizApp {
         }
     }
 
-    fn open_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let mut dlg = rfd::AsyncFileDialog::new()
             .add_filter("VTR architecture", &["xml"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
         }
-        if let Some(p) = dlg.pick_file() {
-            self.load(p);
-        }
+        self.dialog = Some(bg::pick_file(ctx, dlg));
     }
 
-    fn export_dot(&mut self) {
+    fn export_dot(&mut self, ctx: &egui::Context) {
+        if self.saving.is_some() {
+            return;
+        }
         let stem = self
             .path
             .as_ref()
             .and_then(|p| p.file_stem())
             .map(|s| format!("{}_equivalent_sites.dot", s.to_string_lossy()))
             .unwrap_or_else(|| "equivalent_sites.dot".into());
-        if let Some(p) = rfd::FileDialog::new()
+        let dlg = rfd::AsyncFileDialog::new()
             .add_filter("Graphviz", &["dot", "gv"])
-            .set_file_name(stem)
-            .save_file()
-        {
-            self.status = match std::fs::write(&p, self.graph.to_dot()) {
-                Ok(()) => format!("Wrote {}", p.display()),
-                Err(e) => format!("Export failed: {e}"),
-            };
-        }
+            .set_file_name(stem);
+        self.saving = Some(bg::save_file(ctx, dlg, self.graph.to_dot()));
     }
 
     fn to_screen(&self, rect: Rect, p: Pos2) -> Pos2 {
@@ -138,15 +185,16 @@ impl VizApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Open…").clicked() {
-                self.open_dialog();
+            let busy = self.busy();
+            if ui.add_enabled(!busy, egui::Button::new("📂 Open…")).clicked() {
+                self.open_dialog(ui.ctx());
             }
             if ui
-                .add_enabled(self.path.is_some(), egui::Button::new("⟳ Reload"))
+                .add_enabled(self.path.is_some() && !busy, egui::Button::new("⟳ Reload"))
                 .clicked()
             {
                 if let Some(p) = self.path.clone() {
-                    self.load(p);
+                    self.load(ui.ctx(), p);
                 }
             }
             ui.separator();
@@ -166,10 +214,10 @@ impl VizApp {
                 self.fit_pending = true;
             }
             if ui
-                .add_enabled(!self.graph.nodes.is_empty(), egui::Button::new("Export DOT…"))
+                .add_enabled(!self.graph.nodes.is_empty() && self.saving.is_none(), egui::Button::new("Export DOT…"))
                 .clicked()
             {
-                self.export_dot();
+                self.export_dot(ui.ctx());
             }
             ui.separator();
             ui.label("🔍");
@@ -534,10 +582,11 @@ impl VizApp {
 
 impl eframe::App for VizApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tasks(ctx);
         // Drag-and-drop of XML files.
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(p) = dropped {
-            self.load(p);
+            self.load(ctx, p);
         }
         let typing = ctx.wants_keyboard_input();
         ctx.input(|i| {
@@ -549,12 +598,21 @@ impl eframe::App for VizApp {
             }
         });
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
-            self.open_dialog();
+            self.open_dialog(ctx);
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if let Some((p, _)) = &self.loading {
+                    ui.spinner();
+                    ui.label(format!("Loading {}…", p.display()));
+                    ui.separator();
+                } else if self.dialog.is_some() {
+                    ui.spinner();
+                    ui.label("Waiting for file dialog…");
+                    ui.separator();
+                }
                 if let Some(e) = &self.error {
                     ui.colored_label(Color32::from_rgb(230, 80, 80), e);
                 } else {

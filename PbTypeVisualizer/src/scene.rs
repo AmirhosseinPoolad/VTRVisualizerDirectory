@@ -8,6 +8,7 @@
 use crate::arch::{IcKind, PbType, PortKind, parse_ref};
 use crate::router::{self, Cell, EAST, Grid};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// World units per grid cell.
@@ -236,7 +237,9 @@ impl Scene {
         }
     }
 
-    pub fn build(pb: &PbType, mode_idx: Option<usize>, opts: Options) -> Scene {
+    /// Build, lay out and route one level. Setting `cancel` stops routing
+    /// early (the result is then incomplete and should be discarded).
+    pub fn build(pb: &PbType, mode_idx: Option<usize>, opts: Options, cancel: &AtomicBool) -> Scene {
         let mut s = Scene {
             title: pb.name.clone(),
             ..Default::default()
@@ -255,7 +258,7 @@ impl Scene {
 
         let mode = mode_idx.and_then(|m| pb.modes.get(m));
         let Some(mode) = mode else {
-            s.layout_and_route();
+            s.layout_and_route(cancel);
             return s;
         };
 
@@ -425,13 +428,13 @@ impl Scene {
             s.nets[ni].clock = clock;
         }
 
-        s.layout_and_route();
+        s.layout_and_route(cancel);
         s
     }
 }
 
 impl Scene {
-    fn layout_and_route(&mut self) {
+    fn layout_and_route(&mut self, cancel: &AtomicBool) {
         let n = self.nodes.len();
 
         // ---- connectivity between owners
@@ -756,10 +759,10 @@ impl Scene {
             .unwrap_or(margin + 2);
         self.h = bottom + margin + 1;
 
-        self.route();
+        self.route(cancel);
     }
 
-    fn route(&mut self) {
+    fn route(&mut self, cancel: &AtomicBool) {
         let t0 = Instant::now();
         let mut grid = Grid::new(self.w, self.h);
         grid.block_rect(0, 0, self.w - 1, 0, false);
@@ -782,6 +785,9 @@ impl Scene {
         order.sort_by_key(|&ni| key(self, ni));
 
         for ni in order {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let src = self.pins[self.nets[ni].source].cell;
             let mut sinks: Vec<Cell> = self.nets[ni].sinks.iter().map(|&k| self.pins[k].cell).collect();
             sinks.sort_by_key(|&c| dist(src, c));

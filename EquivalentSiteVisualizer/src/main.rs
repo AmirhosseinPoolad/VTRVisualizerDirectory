@@ -1,5 +1,6 @@
 mod app;
 mod arch;
+mod bg;
 mod graph;
 
 use std::path::PathBuf;
@@ -16,6 +17,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "VTR Equivalent Sites Visualizer",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::VizApp::new(path)))),
+        Box::new(move |cc| Ok(Box::new(app::VizApp::new(&cc.egui_ctx, path)))),
     )
 }

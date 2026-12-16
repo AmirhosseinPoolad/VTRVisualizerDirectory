@@ -1,5 +1,6 @@
 mod app;
 mod arch;
+mod bg;
 mod router;
 mod scene;
 mod style;
@@ -40,7 +41,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "VTR pb_type Visualizer",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::VizApp::new(path)))),
+        Box::new(move |cc| Ok(Box::new(app::VizApp::new(&cc.egui_ctx, path)))),
     ) {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -97,7 +98,7 @@ fn export_svgs(args: &[String], i: usize) -> Result<(), String> {
                 ),
                 _ => (heading.to_string(), name.to_string()),
             };
-            let s = scene::Scene::build(pb, m, opts);
+            let s = scene::Scene::build(pb, m, opts, &std::sync::atomic::AtomicBool::new(false));
             let failed = s.nets.iter().filter(|n| n.failed).count();
             let file = format!("{out}/{}.svg", n.replace(['/', ' '], "_"));
             std::fs::write(&file, svg::render(&s, &h)).map_err(|e| e.to_string())?;
